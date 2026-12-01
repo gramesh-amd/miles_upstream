@@ -39,7 +39,10 @@ result is a line of <SAVE_DIR>/.offline_evals.txt:
 miles' eval lines (an offline score replaces an in-run one for the same iteration). Those
 results arrive after the checkpoint is written, so --await-eval-every N keeps every unscored
 checkpoint whose step+1 is a multiple of N until its score is in (the steps eval_watch.sh
-submits with EVAL_EVERY=N); a checkpoint whose eval never lands is kept, never deleted.
+submits with EVAL_EVERY=N), for at most --await-max-hours after it was written (default 24; then
+it is ranked like any other unscored checkpoint, with a warning). With --offline-scores only the
+offline results rank (cached in-run scores of the same save dir are ignored). Deleting iter_<N>
+also deletes its HF conversion <SAVE_DIR>/hf/iter_<N> (written by the offline eval jobs).
 
 SAFETY: if no scores can be found at all, this falls back to pure recency and says so. An
 empty score set is never treated as "everything scored zero".
@@ -242,8 +245,9 @@ def prune_once(a) -> None:
             "assign another run's scores to these checkpoints. Scoring disabled for this pass."
         )
     if a.offline_scores:
-        # Not cached: the file lives in the save dir and only grows.
-        scores.update(parse_offline_scores([Path(p) for p in a.offline_scores], tuple(a.offline_metric)))
+        # Rank by the offline results only (in-run n=4 scores cached from an earlier phase would mix
+        # two scales and would also end the hold below). Not cached: the file only grows.
+        scores = parse_offline_scores([Path(p) for p in a.offline_scores], tuple(a.offline_metric))
 
     keep: dict[int, str] = {}
 
@@ -267,9 +271,19 @@ def prune_once(a) -> None:
         keep.setdefault(it, f"newest {a.keep_recent}")
 
     if a.await_eval_every:
+        now = time.time()
         for it in iters:
-            if (it + 1) % a.await_eval_every == 0 and it not in scores:
+            if (it + 1) % a.await_eval_every != 0 or it in scores:
+                continue
+            try:
+                age_h = (now - (save_dir / f"iter_{it:07d}").stat().st_mtime) / 3600
+            except OSError:
+                continue
+            if age_h <= a.await_max_hours:
                 keep.setdefault(it, "awaiting its offline eval")
+            else:
+                print(f"  WARN iter_{it:07d} has no offline eval result {age_h:.0f} h after it was written; "
+                      "no longer holding it")
 
     scored = {it: scores[it] for it in iters if it in scores}
     if scored:
@@ -317,6 +331,13 @@ def prune_once(a) -> None:
             continue
         # The rollout dataset state for that step is dead weight once the ckpt is gone.
         (save_dir / "rollout" / f"global_dataset_state_dict_{it}.pt").unlink(missing_ok=True)
+        hf = save_dir / "hf" / f"iter_{it:07d}"
+        if hf.is_dir():
+            try:
+                shutil.rmtree(hf)
+                print(f"    DELETED hf/iter_{it:07d}  (its HF conversion)")
+            except OSError as exc:
+                print(f"    WARN failed to delete {hf}: {exc}")
 
     usage = shutil.disk_usage(save_dir)
     print(f"    volume: {usage.free / 1e12:.1f} TB free of {usage.total / 1e12:.0f} TB")
@@ -344,6 +365,8 @@ def main() -> int:
                    help="keys of the offline result to average (default: lcb_v3)")
     p.add_argument("--await-eval-every", type=int, default=0, metavar="N",
                    help="keep unscored checkpoints with (step+1) %% N == 0 until scored")
+    p.add_argument("--await-max-hours", type=float, default=24.0,
+                   help="stop holding an unscored checkpoint this long after it was written")
     p.add_argument("--interval", type=int, default=300, help="loop sleep seconds")
     p.add_argument("--once", action="store_true")
     p.add_argument("--dry-run", action="store_true")

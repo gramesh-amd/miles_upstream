@@ -224,15 +224,15 @@ def log_per_domain_metrics(rollout_id, args, samples: list[Sample], rollout_extr
             for r in recs:
                 if (d := r["domains"].get(key)) is not None:
                     by_domain[d].append(r)
-            if not by_domain:
-                continue
-            trained_counts = defaultdict(int)
-            for s in trained:
-                trained_counts[_domain(_meta(s), key) or "other"] += 1
             imp_by_domain: dict[str, list[dict]] = defaultdict(list)
             for r in imputed:  # like the graded records: a sample without the field is left out
                 if (d := r["domains"].get(key)) is not None:
                     imp_by_domain[d].append(r)
+            if not by_domain and not (with_retired and imp_by_domain):
+                continue
+            trained_counts = defaultdict(int)
+            for s in trained:
+                trained_counts[_domain(_meta(s), key) or "other"] += 1
             for domain in sorted(set(by_domain) | set(trained_counts) | (set(imp_by_domain) if with_retired else set())):
                 m = _stats(by_domain[domain], n_per_prompt) if by_domain.get(domain) else {"count": 0}
                 m["trained_count"] = trained_counts.get(domain, 0)

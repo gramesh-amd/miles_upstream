@@ -31,8 +31,17 @@ for kv in "$@"; do
       EVAL_MODE=offline) MARKS="${MARKS}_offline" ;;
    esac
 done
-for kv in "$@"; do case "${kv}" in EVAL_CTX=*) [[ "${MARKS}" == *_offline ]] && MARKS="${MARKS}_ctx${kv#*=}" ;; esac; done
+# Offline marks per context (36864, the default, has no suffix) and smoke (EVAL_LIMIT) passes apart.
+for kv in "$@"; do
+   case "${kv}" in
+      EVAL_CTX=36864) ;;
+      EVAL_CTX=*) [[ "${MARKS}" == *_offline* ]] && MARKS="${MARKS}_ctx${kv#*=}" ;;
+      EVAL_LIMIT=0) ;;
+      EVAL_LIMIT=*) [[ "${MARKS}" == *_offline* ]] && MARKS="${MARKS}_smoke" ;;
+   esac
+done
 EVAL_EVERY="${EVAL_EVERY:-1}"
+[[ "${EVAL_EVERY}" =~ ^[1-9][0-9]*$ ]] || { echo "EVAL_EVERY must be a positive integer, got '${EVAL_EVERY}'"; exit 1; }
 mkdir -p "${MARKS}"
 
 latest="$(cat "${SAVE_DIR}/latest_checkpointed_iteration.txt" 2>/dev/null)"
@@ -56,4 +65,4 @@ for d in "${SAVE_DIR}"/iter_*; do
    echo "${job}" > "${MARKS}/${step}"
    echo "iter ${step}: submitted eval job ${job}"
 done
-echo "results so far: ${SAVE_DIR}/.evals.txt"
+if [[ "${MARKS}" == *_offline* ]]; then echo "results so far: ${SAVE_DIR}/.offline_evals*.txt"; else echo "results so far: ${SAVE_DIR}/.evals.txt"; fi

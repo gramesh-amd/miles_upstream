@@ -15,7 +15,21 @@ SAVE_DIR="${1:?usage: eval_watch_loop.sh <SAVE_DIR> <JOBID[,JOBID...]> [VAR=VALU
 JOBS="${2:?usage: eval_watch_loop.sh <SAVE_DIR> <JOBID[,JOBID...]> [VAR=VALUE ...]}"
 shift 2
 say() { echo "[$(date '+%F %T')] $*"; }
-alive() { [ -n "$(squeue -h -j "${JOBS}" -o %i 2>/dev/null)" ]; }
+# 0: a training job is still queued or running; 1: none is; a failing squeue (busy controller) is
+# retried rather than read as "training finished".
+alive() {
+   local out tries=0
+   until out="$(squeue -h -j "${JOBS}" -o %i 2>/dev/null)"; do
+      tries=$((tries + 1))
+      # squeue also fails for job ids the controller no longer knows; sacct then says whether they ended.
+      if [ "${tries}" -ge 5 ]; then
+         [ -n "$(sacct -n -X -j "${JOBS}" -o State 2>/dev/null | grep -E 'PENDING|RUNNING|REQUEUED|SUSPENDED')" ] && return 0
+         return 1
+      fi
+      say "squeue failed; retrying in 60 s"; sleep 60
+   done
+   [ -n "${out}" ]
+}
 say "watching ${SAVE_DIR} while ${JOBS} is queued or running (every ${WATCH_INTERVAL_S:-600} s); args: $*"
 while alive; do
    bash "${LUX_DIR}/eval_watch.sh" "${SAVE_DIR}" "$@" 2>&1 | sed "s/^/  /"

@@ -341,3 +341,29 @@ def test_per_domain_incl_retired(monkeypatch):
     # A domain seen only through skipped prompts still gets its incl_retired stats.
     assert d["rollout/domain/route/function/incl_retired/solve_rate"] == pytest.approx(1.0)
     assert d["rollout/domain/route/function/count"] == 0
+
+
+def test_per_domain_only_skips_this_step(monkeypatch):
+    """A step whose only records are skipped prompts still logs their incl_retired stats."""
+    import per_domain_logger as pdl
+
+    logged = []
+    monkeypatch.setattr(pdl.tracking, "log", lambda args, d, step_key=None: logged.append(d))
+    monkeypatch.setattr(pdl, "compute_rollout_step", lambda args, rid: rid)
+    pdl.WINDOW.drain()
+    pdl.RETIRED.drain()
+    pdl.note_retired_skip([Sample(prompt="x", metadata={"route": "stdio", "src": "s"}) for _ in range(N)])
+    pdl.log_per_domain_metrics(4, SimpleNamespace(n_samples_per_prompt=N), [], {}, 0.0)
+    d = logged[-1]
+    assert d["rollout/domain/route/stdio/incl_retired/count_imputed"] == N
+    assert d["rollout/domain/route/stdio/incl_retired/solve_rate"] == pytest.approx(1.0)
+
+
+def test_code_skip_ignores_non_code_prompts():
+    import code_reward as cr
+
+    cr.RETIRED_SKIPS.drain()
+    cr.note_retired_skip([Sample(prompt="x", metadata={"rm_type": "math"}) for _ in range(N)])
+    cr.note_retired_skip([Sample(prompt="x", metadata={"rm_type": "code"}) for _ in range(N)])
+    cr.note_retired_skip([Sample(prompt="x", metadata={}) for _ in range(N)])  # no rm_type: code data
+    assert cr.RETIRED_SKIPS.drain() == 2 * N

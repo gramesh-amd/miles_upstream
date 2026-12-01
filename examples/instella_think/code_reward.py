@@ -744,7 +744,11 @@ RETIRED_SKIPS = _RetiredSkips()
 
 
 def note_retired_skip(group) -> None:
-    """Called by retire_solved for each prompt it skips (group = the prompt's unsent samples)."""
+    """Called by retire_solved for each prompt it skips (group = the prompt's unsent samples). Only
+    code prompts count (a mixed dataset's other prompts are not in WINDOW either)."""
+    meta = getattr(group[0], "metadata", None) if group else None
+    if isinstance(meta, dict) and meta.get("rm_type", "code") != "code":
+        return
     RETIRED_SKIPS.add(len(group))
 
 

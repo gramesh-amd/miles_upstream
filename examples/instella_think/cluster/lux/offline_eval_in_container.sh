@@ -5,6 +5,7 @@
 # (eval_code_wandb.py: offline_eval/, offline_eval_detail/, offline_eval_by_difficulty/,
 # offline_eval_by_route/ on the train/step axis).
 #
+#   (the job's first node is the CPU grading node, run_sandbox_node.sh; these are the GPU nodes)
 #   rank 0     : converts EVAL_SOURCE_DIR/iter_<EVAL_STEP> to HF once (cached in EVAL_SOURCE_DIR/hf/;
 #                EVAL_STEP=release evaluates the base model's HF dir), then serves it like the
 #                others, runs eval_code_ckpt.py against every node's server, logs to W&B and appends
@@ -92,20 +93,30 @@ if [ "${NODE_RANK}" = 0 ]; then
       EVAL_HF="${BASE_HF}"
    else
       SRC="${EVAL_SOURCE_DIR}/iter_$(printf %07d "${EVAL_STEP}")"
-      [ -f "${SRC}/common.pt" ] || fail "no checkpoint iter ${EVAL_STEP} in ${EVAL_SOURCE_DIR}"
       EVAL_HF="${EVAL_SOURCE_DIR}/hf/iter_$(printf %07d "${EVAL_STEP}")"
-      # Another job (a second context length of the same checkpoint) may be converting it now.
+      mkdir -p "$(dirname "${EVAL_HF}")"
+      # Another job (a second context length of the same checkpoint) may be converting it now: an
+      # mkdir lock holding the converting job's id. A lock older than 2 h is a killed conversion
+      # (one takes ~10 min) and is taken over.
       _clock="${EVAL_HF}.converting"; waited=0
-      until mkdir -p "$(dirname "${EVAL_HF}")" && mkdir "${_clock}" 2>/dev/null; do
-         [ -f "${EVAL_HF}/model.safetensors.index.json" ] && break
-         [ "${waited}" -ge 5400 ] && fail "another job has held ${_clock} for 90 min; delete it if stale"
+      until [ -f "${EVAL_HF}/model.safetensors.index.json" ] || mkdir "${_clock}" 2>/dev/null; do
+         if [ -n "$(find "${_clock}" -maxdepth 0 -mmin +120 2>/dev/null)" ]; then
+            say "taking over stale conversion lock ${_clock} ($(cat "${_clock}/job" 2>/dev/null))"
+            rm -rf "${_clock}"; continue
+         fi
+         [ "${waited}" -ge 7200 ] && fail "another job ($(cat "${_clock}/job" 2>/dev/null)) has held ${_clock} for 2 h"
          sleep 20; waited=$((waited + 20))
       done
       if [ -f "${EVAL_HF}/model.safetensors.index.json" ]; then
          say "using converted checkpoint ${EVAL_HF}"
+         rmdir "${_clock}" 2>/dev/null || rm -rf "${_clock}" 2>/dev/null || true
       else
-         say "converting ${SRC} to HF format in ${EVAL_HF}"
+         echo "${SLURM_JOB_ID}" > "${_clock}/job"
          TMP="${EVAL_HF}.tmp.${SLURM_JOB_ID}"
+         # A cancelled job must not leave the lock (or 30 GB of half-written shards) behind.
+         trap 'rm -rf "${TMP}" "${_clock}"' EXIT
+         [ -f "${SRC}/common.pt" ] || fail "no checkpoint iter ${EVAL_STEP} in ${EVAL_SOURCE_DIR} (and no HF copy in ${EVAL_HF})"
+         say "converting ${SRC} to HF format in ${EVAL_HF}"
          rm -rf "${TMP}"
          # Rows past config.json's vocab_size are dropped explicitly (see eval_in_container.sh).
          VOCAB="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["vocab_size"])' "${BASE_HF}/config.json")" \
@@ -113,17 +124,19 @@ if [ "${NODE_RANK}" = 0 ]; then
          PYTHONPATH="${PWD}:${MEGATRON_PATH}" python3 tools/convert_torch_dist_to_hf.py \
             --model-name deepseekv3 --vocab-size "${VOCAB}" \
             --input-dir "${SRC}" --output-dir "${TMP}" --origin-hf-dir "${BASE_HF}" \
-            > "${JOB_DIR}/convert.log" 2>&1 || { rmdir "${_clock}" 2>/dev/null; fail "checkpoint conversion failed (see ${JOB_DIR}/convert.log)"; }
+            > "${JOB_DIR}/convert.log" 2>&1 || fail "checkpoint conversion failed (see ${JOB_DIR}/convert.log)"
          sync
-         mv "${TMP}" "${EVAL_HF}" || { rmdir "${_clock}" 2>/dev/null; fail "could not move ${TMP} into place"; }
+         [ -e "${EVAL_HF}" ] && fail "${EVAL_HF} appeared during the conversion (another job without the lock?)"
+         mv "${TMP}" "${EVAL_HF}" || fail "could not move ${TMP} into place"
          say "converted ($(grep -c . "${EVAL_HF}/model.safetensors.index.json") index lines)"
+         rm -rf "${_clock}"
+         trap - EXIT
       fi
-      rmdir "${_clock}" 2>/dev/null || true
    fi
    check_shards "${EVAL_HF}" || fail "HF checkpoint ${EVAL_HF} is incomplete; delete it to reconvert"
    echo "${EVAL_HF}" > "${JOB_DIR}/eval_hf"
 else
-   await "${JOB_DIR}/eval_hf" 7200 "the HF checkpoint"
+   await "${JOB_DIR}/eval_hf" 10800 "the HF checkpoint"
    EVAL_HF="$(cat "${JOB_DIR}/eval_hf")"
    waited=0
    until check_shards "${EVAL_HF}"; do
@@ -156,7 +169,7 @@ setsid python3 -m sglang.launch_server \
    --enable-fp32-lm-head \
    > "${SLOG}" 2>&1 < /dev/null &
 SPID=$!
-stop_server() { kill -- "-${SPID}" 2>/dev/null; sleep 5; kill -9 -- "-${SPID}" 2>/dev/null; pkill -9 -f 'sglang' 2>/dev/null; }
+stop_server() { kill -- "-${SPID}" 2>/dev/null; sleep 5; kill -9 -- "-${SPID}" 2>/dev/null; }
 trap stop_server EXIT
 URL="http://${NODE_IP}:${PORT}"
 waited=0
@@ -246,12 +259,25 @@ say "scores: ${SCORES}"
 if [ "${WANDB_MODE:-online}" != offline ] && [ "${EVAL_LIMIT:-0}" = 0 ]; then
    SERIES="${EVAL_SERIES_ID:-$(basename "${EVAL_SOURCE_DIR}")-offline_eval${CTX_TAG}}"
    W_STEP="${EVAL_STEP}"; [ "${EVAL_STEP}" = release ] && W_STEP=0
-   WANDB_DIR="${WANDB_LOCAL_DIR}" NETRC="${NETRC_PATH}" HTTPS_PROXY="${LUX_PROXY}" HTTP_PROXY="${LUX_PROXY}" \
-      timeout 900 python3 "${I}/eval_code_wandb.py" --summary "${OUT}/summary.json" --step "${W_STEP}" \
-      --project "${WANDB_PROJECT:-miles-MI355-code}" --run-name "${SERIES}" ${WANDB_GROUP:+--group "${WANDB_GROUP}"} \
-      > "${JOB_DIR}/wandb.log" 2>&1 \
-      && say "W&B: series ${SERIES} step ${W_STEP}: $(tail -1 "${JOB_DIR}/wandb.log")" \
-      || say "W&B logging failed (see ${JOB_DIR}/wandb.log; scores are in ${OUT}/summary.json)"
+   # One writer per series at a time: two jobs resuming the same W&B run interleave its history and
+   # W&B drops rows. mkdir lock in the save dir; one older than 30 min is a killed writer.
+   _wlock="${EVAL_SOURCE_DIR}/.wandb-${SERIES}.lock"; waited=0
+   until mkdir "${_wlock}" 2>/dev/null; do
+      [ -n "$(find "${_wlock}" -maxdepth 0 -mmin +30 2>/dev/null)" ] && { rm -rf "${_wlock}"; continue; }
+      [ "${waited}" -ge 3600 ] && { say "W&B lock ${_wlock} held for 1 h; logging anyway"; break; }
+      sleep 15; waited=$((waited + 15))
+   done
+   ok=0
+   for attempt in 1 2 3; do
+      WANDB_DIR="${WANDB_LOCAL_DIR}" NETRC="${NETRC_PATH}" HTTPS_PROXY="${LUX_PROXY}" HTTP_PROXY="${LUX_PROXY}" \
+         timeout 900 python3 "${I}/eval_code_wandb.py" --summary "${OUT}/summary.json" --step "${W_STEP}" \
+         --project "${WANDB_PROJECT:-miles-MI355-code}" --run-name "${SERIES}" ${WANDB_GROUP:+--group "${WANDB_GROUP}"} \
+         > "${JOB_DIR}/wandb.log" 2>&1 && { ok=1; break; }
+      sleep 60
+   done
+   rmdir "${_wlock}" 2>/dev/null
+   [ "${ok}" = 1 ] && say "W&B: series ${SERIES} step ${W_STEP}: $(tail -1 "${JOB_DIR}/wandb.log")" \
+      || say "W&B logging failed 3 times (see ${JOB_DIR}/wandb.log; scores are in ${OUT}/summary.json)"
 fi
 touch "${JOB_DIR}/eval_done"
 say "done"

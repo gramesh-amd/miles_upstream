@@ -503,8 +503,8 @@ adds the scores to a W&B series keyed by `train/step`.
 
 **On Lux, as a job.** `run.sbatch ... EVAL_ONLY=1 EVAL_MODE=offline EVAL_STEP=<step|release>
 EVAL_SOURCE_DIR=<SAVE_DIR>` (`cluster/lux/offline_eval_in_container.sh`) does all of the above
-on its own nodes: the first node grades (bench sandbox), every other node serves one TP=1/DP=8
-sglang replica set, and `eval_code_ckpt.py --url <every server>` sends each request to the least
+on its own nodes: the first node is the CPU grading node (bench sandbox), every GPU node serves
+one TP=1/DP=8 sglang replica set (the first GPU node also runs the client), and `eval_code_ckpt.py --url <every server>` sends each request to the least
 busy one. Defaults: the five sets, `EVAL_N=10`, `EVAL_CTX=36864` / `EVAL_MAX_NEW=32768` (64k:
 `EVAL_CTX=67584 EVAL_MAX_NEW=65536`). Results go to `<SAVE_DIR>/offline_evals/ctx<CTX>_n<N>/<iter>/`,
 a pass@1 line to `<SAVE_DIR>/.offline_evals[.ctx<CTX>].txt`, and W&B series
@@ -513,7 +513,8 @@ offline_eval_by_difficulty/*, offline_eval_by_route/*). With 4 serving nodes one
 takes ~1-2 h at 32k (base model: 1.5 h). A training spec with `OFFLINE_EVALS=1` (the v8 code recipe)
 runs no in-run eval; start `cluster/lux/eval_watch_loop.sh <SAVE_DIR> <job ids> EVAL_MODE=offline`
 with `EVAL_EVERY=40 EVAL_NODES=5` on the login node, and the pruner ranks checkpoints by the
-offline results and keeps each scheduled one until its result is in.
+offline results only and keeps each scheduled one until its result is in (at most 24 h,
+`--await-max-hours`); deleting a checkpoint also deletes its `hf/` conversion.
 
 Reference, the RL starting point (pass@1, n=4, T=0.6, 32k):
 
