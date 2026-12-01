@@ -501,6 +501,20 @@ dir>` rescores saved generations without the model, e.g. after a grader change; 
 <dir>/summary.json --step <training step> --project <project> --run-name <run>-offline_eval`
 adds the scores to a W&B series keyed by `train/step`.
 
+**On Lux, as a job.** `run.sbatch ... EVAL_ONLY=1 EVAL_MODE=offline EVAL_STEP=<step|release>
+EVAL_SOURCE_DIR=<SAVE_DIR>` (`cluster/lux/offline_eval_in_container.sh`) does all of the above
+on its own nodes: the first node grades (bench sandbox), every other node serves one TP=1/DP=8
+sglang replica set, and `eval_code_ckpt.py --url <every server>` sends each request to the least
+busy one. Defaults: the five sets, `EVAL_N=10`, `EVAL_CTX=36864` / `EVAL_MAX_NEW=32768` (64k:
+`EVAL_CTX=67584 EVAL_MAX_NEW=65536`). Results go to `<SAVE_DIR>/offline_evals/ctx<CTX>_n<N>/<iter>/`,
+a pass@1 line to `<SAVE_DIR>/.offline_evals[.ctx<CTX>].txt`, and W&B series
+`<SAVE_DIR name>-offline_eval[-ctx<CTX>]` (offline_eval/*, offline_eval_detail/*,
+offline_eval_by_difficulty/*, offline_eval_by_route/*). With 4 serving nodes one checkpoint
+takes ~1-2 h at 32k (base model: 1.5 h). A training spec with `OFFLINE_EVALS=1` (the v8 code recipe)
+runs no in-run eval; start `cluster/lux/eval_watch_loop.sh <SAVE_DIR> <job ids> EVAL_MODE=offline`
+with `EVAL_EVERY=40 EVAL_NODES=5` on the login node, and the pruner ranks checkpoints by the
+offline results and keeps each scheduled one until its result is in.
+
 Reference, the RL starting point (pass@1, n=4, T=0.6, 32k):
 
 | model | HumanEval+ | MBPP+ | LCB v5 | LCB v6 | LCB v5+v6 |
@@ -599,6 +613,11 @@ In W&B (`rollout/step` axis for `rollout/*`), besides miles' own `rollout/*`, `e
   (`--async-data-buffer-capacity-factor`); in-flight groups still finish.
 - `rollout/retire/*` (`RETIRE_SOLVED=1`): `n_retired` prompts currently retired, and since the last step
   `skipped` draws, `returned` retired prompts served, `newly_retired` and `reactivated`.
+- `rollout/code/incl_retired/*` and `rollout/domain/<key>/<d>/incl_retired/*` (`RETIRE_SOLVED=1`):
+  the pass metrics again, counting every sample of a prompt skipped as retired as solved (pass rate
+  1; `n_imputed` / `count_imputed` say how many). Retirement keeps the solved prompts out of the
+  pool, so the plain `rollout/code/*` rates are over an ever harder pool and can stay flat or fall
+  while the model improves; the `incl_retired` rates are over the whole dataset as drawn.
 - `train/entropy_loss`: the policy entropy on training tokens. A steady fall is the
   sharpening that preceded collapse in the math runs.
 

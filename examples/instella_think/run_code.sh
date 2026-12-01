@@ -341,7 +341,7 @@ fi
 echo
 if [ "${OFFLINE_EVALS}" = "1" ]; then
    echo "OFFLINE EVALS: in-run eval off (EVAL_INTERVAL=${EVAL_INTERVAL}); score checkpoints with, on the login node,"
-   echo "  EVAL_EVERY=${OFFLINE_EVAL_EVERY} examples/instella_think/cluster/lux/eval_watch_loop.sh ${SAVE_DIR} <training job id> EVAL_MODE=offline"
+   echo "  EVAL_EVERY=${OFFLINE_EVAL_EVERY} EVAL_NODES=5 examples/instella_think/cluster/lux/eval_watch_loop.sh ${SAVE_DIR} <training job id> EVAL_MODE=offline"
 fi
 echo "Watch:   tail -f ${OUT}"
 echo "Reward:  grep 'CODE_REWARD scored' ${OUT}"
