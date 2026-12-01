@@ -32,6 +32,36 @@ def test_parse_scores():
         assert abs(got[k] - v) < 1e-6, (k, got[k], v)
 
 
+def test_offline_scores_and_await():
+    """Offline results rank the checkpoints; scheduled-but-unscored ones wait for their eval."""
+    from types import SimpleNamespace
+
+    with tempfile.TemporaryDirectory() as d:
+        sd = Path(d)
+        for it in (39, 59, 79, 99, 119, 139):
+            (sd / f"iter_{it:07d}").mkdir()
+            (sd / f"iter_{it:07d}" / "common.pt").write_text("x")
+        (sd / "latest_checkpointed_iteration.txt").write_text("139")
+        off = sd / ".offline_evals.txt"
+        off.write_text(
+            'iter 39 n=10 ctx=36864: {"lcb_v3": 0.70, "humanevalplus": 0.99}\n'
+            "iter 79 n=10 ctx=36864: {'lcb_v3': 0.95}\n"  # not JSON: ignored
+            'iter 79 n=10 ctx=36864: {"lcb_v3": 0.90}\n'
+            'iter release n=10 ctx=36864: {"lcb_v3": 0.99}\n'
+            "garbage\n")
+        got = pc.parse_offline_scores([off], ("lcb_v3",))
+        assert got == {39: 0.70, 79: 0.90}, got
+        assert pc.parse_offline_scores([off], ("lcb_v3", "humanevalplus"))[39] == (0.70 + 0.99) / 2
+        a = SimpleNamespace(save_dir=str(sd), keep_recent=1, keep_best=1, protect=None, metric=["eval/lcb_v3"],
+                            log=[], tag=None, offline_scores=[str(off)], offline_metric=["lcb_v3"],
+                            await_eval_every=40, dry_run=False)
+        pc.prune_once(a)
+        left = sorted(int(p.name[5:]) for p in sd.glob("iter_*"))
+        # 139 newest/latest, 79 best, 119 awaiting its eval; 39 (scored, not best), 59, 99 (never scheduled) go.
+        assert left == [79, 119, 139], left
+
+
 if __name__ == "__main__":
     test_parse_scores()
+    test_offline_scores_and_await()
     print("ok")

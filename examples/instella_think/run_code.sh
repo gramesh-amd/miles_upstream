@@ -164,6 +164,16 @@ export EPS_CLIP="${EPS_CLIP:-0.2}"
 export EPS_CLIP_HIGH="${EPS_CLIP_HIGH:-0.28}"
 export FP32_TRAINER_READOUT="${FP32_TRAINER_READOUT:-1}"
 export SAVE_INTERVAL="${SAVE_INTERVAL:-20}"
+# OFFLINE_EVALS=1: no in-run eval (it pauses training while it runs); checkpoints are scored by
+# separate jobs (cluster/lux/eval_watch.sh EVAL_MODE=offline, every OFFLINE_EVAL_EVERY steps) and
+# the pruner ranks by those results (<SAVE_DIR>/.offline_evals.txt) and keeps a scheduled
+# checkpoint until its result is in.
+OFFLINE_EVALS="${OFFLINE_EVALS:-0}"
+OFFLINE_EVAL_EVERY="${OFFLINE_EVAL_EVERY:-40}"
+OFFLINE_PRUNE_METRIC="${OFFLINE_PRUNE_METRIC:-lcb_v3}"
+if [ "${OFFLINE_EVALS}" = "1" ]; then
+   export EVAL_INTERVAL="${EVAL_INTERVAL:-100000}"
+fi
 export EVAL_INTERVAL="${EVAL_INTERVAL:-20}"
 export DUMP_ROLLOUTS="${DUMP_ROLLOUTS:-1}"
 export DUMP_DIR="${DUMP_DIR:-${DUMP_ROOT}/${SAVE_TAG}}"
@@ -316,14 +326,23 @@ echo "LAUNCHED pid=$! frozen=${FROZEN} log=${OUT}"
 
 if [ "${PRUNE_CHECKPOINTS:-1}" = "1" ]; then
    PRUNE_LOG="${LOG_DIR}/prune-${SAVE_TAG}-${TS}.log"
+   PRUNE_OFFLINE=()
+   if [ "${OFFLINE_EVALS}" = "1" ]; then
+      PRUNE_OFFLINE=(--offline-scores "${SAVE_DIR}/.offline_evals.txt" --await-eval-every "${OFFLINE_EVAL_EVERY}")
+      for m in ${OFFLINE_PRUNE_METRIC}; do PRUNE_OFFLINE+=(--offline-metric "${m}"); done
+   fi
    setsid nohup python3 -u "${SCRIPT_DIR}/prune_checkpoints.py" "${SAVE_DIR}" \
       --keep-recent "${KEEP_RECENT}" --keep-best "${KEEP_BEST}" \
       $(for m in ${PRUNE_METRIC}; do printf -- '--metric %s ' "$m"; done) --tag "${SAVE_TAG}" --log "${OUT}" \
-      > "${PRUNE_LOG}" 2>&1 &
+      ${PRUNE_OFFLINE[@]+"${PRUNE_OFFLINE[@]}"} > "${PRUNE_LOG}" 2>&1 &
    echo "PRUNER  pid=$! log=${PRUNE_LOG}"
 fi
 
 echo
+if [ "${OFFLINE_EVALS}" = "1" ]; then
+   echo "OFFLINE EVALS: in-run eval off (EVAL_INTERVAL=${EVAL_INTERVAL}); score checkpoints with, on the login node,"
+   echo "  EVAL_EVERY=${OFFLINE_EVAL_EVERY} examples/instella_think/cluster/lux/eval_watch_loop.sh ${SAVE_DIR} <training job id> EVAL_MODE=offline"
+fi
 echo "Watch:   tail -f ${OUT}"
 echo "Reward:  grep 'CODE_REWARD scored' ${OUT}"
 echo "Sandbox: ${SCRIPT_DIR}/cluster/code_exec.sh status"

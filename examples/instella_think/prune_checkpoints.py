@@ -31,6 +31,16 @@ checkpoint's iteration number, so `eval 39` pairs with iter_0000039 with no gues
 no wandb API, auth or network. Parsed scores are cached in <SAVE_DIR>/.ckpt_scores.json so
 a log rotation or a restarted pruner does not lose the history it already saw.
 
+OFFLINE EVALS (--offline-scores)
+When checkpoints are scored outside training (cluster/lux/offline_eval_in_container.sh), each
+result is a line of <SAVE_DIR>/.offline_evals.txt:
+    iter 399 n=10 ctx=36864: {"lcb_v3": 0.79, "humanevalplus": 0.91, ...}
+--offline-scores <file> ranks by the mean of --offline-metric (default lcb_v3) instead of
+miles' eval lines (an offline score replaces an in-run one for the same iteration). Those
+results arrive after the checkpoint is written, so --await-eval-every N keeps every unscored
+checkpoint whose step+1 is a multiple of N until its score is in (the steps eval_watch.sh
+submits with EVAL_EVERY=N); a checkpoint whose eval never lands is kept, never deleted.
+
 SAFETY: if no scores can be found at all, this falls back to pure recency and says so. An
 empty score set is never treated as "everything scored zero".
 """
@@ -58,6 +68,32 @@ ITER_DIR = re.compile(r"^iter_(\d+)$")
 NUMPY_SCALAR = re.compile(r"np\.(?:float|int|uint|bool_?)[0-9_]*\(([^()]*)\)|np\.(True|False)_")
 NON_FINITE = re.compile(r"([:,\[(]\s*)[-+]?(?:nan|inf)(?=\s*[,}\])])")
 DEFAULT_METRICS = ("eval/ifeval", "eval/ifbench")
+# "iter 399 n=10 ctx=36864: {json}" -- offline_eval_in_container.sh's .offline_evals*.txt lines.
+OFFLINE_LINE = re.compile(r"^iter (\d+)\b[^:]*: (\{.*\})\s*$")
+
+
+def parse_offline_scores(paths: list[Path], metrics: tuple[str, ...]) -> dict[int, float]:
+    """iteration -> mean of whichever requested metrics are present (a later line wins)."""
+    scores: dict[int, float] = {}
+    for path in paths:
+        try:
+            text = path.read_text(errors="ignore")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            m = OFFLINE_LINE.match(line.strip())
+            if not m:
+                continue
+            try:
+                d = json.loads(m.group(2))
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+            vals = [float(d[k]) for k in metrics if isinstance(d.get(k), (int, float)) and not isinstance(d.get(k), bool)]
+            if vals:
+                scores[int(m.group(1))] = sum(vals) / len(vals)
+    return scores
 
 
 def literal_repr(text: str) -> str:
@@ -199,12 +235,15 @@ def prune_once(a) -> None:
         scores.update(fresh)
         if fresh:
             save_cache(cache_path, scores)
-    elif not scores:
+    elif not scores and not a.offline_scores:
         print(
             "  WARN cannot attribute any training log to this save dir (no --log, no --tag "
             "match). Eval lines are keyed only by rollout_id, so using unrelated logs would "
             "assign another run's scores to these checkpoints. Scoring disabled for this pass."
         )
+    if a.offline_scores:
+        # Not cached: the file lives in the save dir and only grows.
+        scores.update(parse_offline_scores([Path(p) for p in a.offline_scores], tuple(a.offline_metric)))
 
     keep: dict[int, str] = {}
 
@@ -226,6 +265,11 @@ def prune_once(a) -> None:
 
     for it in iters[-a.keep_recent :] if a.keep_recent > 0 else []:
         keep.setdefault(it, f"newest {a.keep_recent}")
+
+    if a.await_eval_every:
+        for it in iters:
+            if (it + 1) % a.await_eval_every == 0 and it not in scores:
+                keep.setdefault(it, "awaiting its offline eval")
 
     scored = {it: scores[it] for it in iters if it in scores}
     if scored:
@@ -294,12 +338,20 @@ def main() -> int:
     )
     p.add_argument("--log", action="append", default=[], help="training log(s) to parse for eval lines")
     p.add_argument("--tag", default=None, help="prefer logs whose filename contains this")
+    p.add_argument("--offline-scores", action="append", default=[], metavar="FILE",
+                   help="offline eval results (.offline_evals.txt lines); rank by these")
+    p.add_argument("--offline-metric", action="append", default=None,
+                   help="keys of the offline result to average (default: lcb_v3)")
+    p.add_argument("--await-eval-every", type=int, default=0, metavar="N",
+                   help="keep unscored checkpoints with (step+1) %% N == 0 until scored")
     p.add_argument("--interval", type=int, default=300, help="loop sleep seconds")
     p.add_argument("--once", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     a = p.parse_args()
     if not a.metric:
         a.metric = list(DEFAULT_METRICS)
+    if not a.offline_metric:
+        a.offline_metric = ["lcb_v3"]
     if a.keep_recent < 1:
         print("FATAL: --keep-recent must be >= 1 so a resume is always possible", file=sys.stderr)
         return 1
@@ -307,6 +359,8 @@ def main() -> int:
     print(
         f"prune_checkpoints: dir={a.save_dir} keep_recent={a.keep_recent} "
         f"keep_best={a.keep_best} metric={'+'.join(a.metric)} dry_run={a.dry_run}"
+        + (f" offline={','.join(a.offline_scores)}:{'+'.join(a.offline_metric)} await_every={a.await_eval_every}"
+           if a.offline_scores else "")
     )
     if a.once:
         prune_once(a)
