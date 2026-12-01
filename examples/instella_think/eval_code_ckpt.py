@@ -66,15 +66,43 @@ def preflight_sandbox(cr, url: str, rows: dict) -> None:
     print(f"bench sandbox: max_tests={cap} (largest problem: {need} tests)", flush=True)
 
 
+class _Servers:
+    """The --url servers (comma-separated); each request goes to the one with the fewest in flight."""
+
+    def __init__(self, urls: list):
+        self.urls, self.lock = urls, threading.Lock()
+        self.inflight = dict.fromkeys(urls, 0)
+        self.sent = dict.fromkeys(urls, 0)
+
+    def acquire(self) -> str:
+        with self.lock:
+            url = min(self.urls, key=lambda u: (self.inflight[u], self.sent[u]))
+            self.inflight[url] += 1
+            self.sent[url] += 1
+            return url
+
+    def release(self, url: str) -> None:
+        with self.lock:
+            self.inflight[url] -= 1
+
+
 def make_generate(a, samp: dict):
     """job -> {response, ntok, truncated}; raises on a failed request or an unfinished generation."""
     if a.api == "sglang":
-        requests.get(f"{a.url}/health", timeout=30).raise_for_status()
+        urls = getattr(a, "urls", None) or [a.url]
+        servers = _Servers(urls)
+        for u in urls:
+            requests.get(f"{u}/health", timeout=30).raise_for_status()
+        a.servers = servers
 
         def generate(job):
-            r = requests.post(f"{a.url}/generate", json={
-                "input_ids": job["input_ids"], "sampling_params": {**samp, "max_new_tokens": job["budget"]}},
-                timeout=14400)
+            url = servers.acquire()
+            try:
+                r = requests.post(f"{url}/generate", json={
+                    "input_ids": job["input_ids"], "sampling_params": {**samp, "max_new_tokens": job["budget"]}},
+                    timeout=14400)
+            finally:
+                servers.release(url)
             r.raise_for_status()
             j = r.json()
             meta = j.get("meta_info") or {}
@@ -306,7 +334,8 @@ def summarize(records: list, n: int) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", help="HF checkpoint dir (tokenizer and chat template); required to generate")
-    ap.add_argument("--url", help="inference server, e.g. http://127.0.0.1:30000; required to generate")
+    ap.add_argument("--url", help="inference server, e.g. http://127.0.0.1:30000, or several comma-separated "
+                                  "(--api sglang; each request goes to the least busy); required to generate")
     ap.add_argument("--api", choices=("sglang", "openai"), default="sglang",
                     help="sglang: native /generate; openai: /v1/completions")
     ap.add_argument("--served-model-name", default=None, help="--api openai model name (default: first of /v1/models)")
@@ -335,7 +364,10 @@ def main() -> None:
         ap.error("--bench-api-url (or CODE_BENCH_API_URL) is required")
     if not a.regrade_from and not (a.model and a.url):
         ap.error("--model and --url are required unless --regrade-from is given")
-    a.url = (a.url or "").rstrip("/")
+    a.urls = [u.strip().rstrip("/") for u in (a.url or "").split(",") if u.strip()]
+    if a.api == "openai" and len(a.urls) > 1:
+        ap.error("--api openai takes a single --url")
+    a.url = a.urls[0] if a.urls else ""
 
     # code_reward reads its sandbox URL at import.
     os.environ["CODE_BENCH_API_URL"] = a.bench_api_url.strip().rstrip("/")
@@ -358,7 +390,9 @@ def main() -> None:
     else:
         records = run_generation(a, cr, rows, out, samp)
         summary = {"model": a.model, "n_samples": a.n_samples, "sampling": samp, "max_new": a.max_new,
-                   "gen_seconds": round(time.time() - t0)}
+                   "ctx": a.ctx, "gen_seconds": round(time.time() - t0)}
+        if getattr(a, "servers", None) is not None:
+            summary["requests_per_server"] = dict(a.servers.sent)
 
     with gzip.open(out / "graded.jsonl.gz", "wt") as fh:
         for r in records:

@@ -13,6 +13,11 @@
 # and adds them to the training run's eval-series run (EVAL_SERIES_ID in the spec, default
 # evals-<SAVE_DIR name>). The training job's in-flight checkpoint is skipped until
 # latest_checkpointed_iteration.txt reaches it.
+#
+# Offline evals (eval_code_ckpt.py: HE+, MBPP+, LCB v3/v5/v6, offline_eval/* dropdowns in W&B): add
+# EVAL_MODE=offline (plus EVAL_CTX / EVAL_MAX_NEW / EVAL_N ...; see offline_eval_in_container.sh).
+# Each context length keeps its own marks. EVAL_EVERY=N (environment) evaluates only checkpoints
+# whose step+1 is a multiple of N (e.g. 40 with SAVE_INTERVAL=20 skips every other one).
 set -uo pipefail
 LUX_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 source "${LUX_DIR}/lux_env.sh"
@@ -21,6 +26,13 @@ shift
 EVAL_NODES="${EVAL_NODES:-4}"
 EVAL_HOURS="${EVAL_HOURS:-6}"
 MARKS="${SAVE_DIR}/.eval_submitted"
+for kv in "$@"; do
+   case "${kv}" in
+      EVAL_MODE=offline) MARKS="${MARKS}_offline" ;;
+   esac
+done
+for kv in "$@"; do case "${kv}" in EVAL_CTX=*) [[ "${MARKS}" == *_offline ]] && MARKS="${MARKS}_ctx${kv#*=}" ;; esac; done
+EVAL_EVERY="${EVAL_EVERY:-1}"
 mkdir -p "${MARKS}"
 
 latest="$(cat "${SAVE_DIR}/latest_checkpointed_iteration.txt" 2>/dev/null)"
@@ -30,6 +42,7 @@ for d in "${SAVE_DIR}"/iter_*; do
    step=$((10#${d##*iter_}))
    [ "${step}" -le "${latest}" ] || continue        # still being written
    [ -e "${MARKS}/${step}" ] && continue
+   [ $(( (step + 1) % EVAL_EVERY )) -eq 0 ] || continue
    # Engine cap: 256 per engine (32/GPU) unless the spec sets one. At 64/GPU, sustained full load
    # crashed every prefilter server within ~35 min (HSA_STATUS_ERROR_EXCEPTION); 32/GPU plus the
    # eval request ramp (EVAL_RAMP_S) scored the same as 16/GPU on the same checkpoint.

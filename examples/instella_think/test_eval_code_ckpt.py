@@ -167,7 +167,21 @@ def check_grade():
     return ok
 
 
-CHECKS = (check_pass_at_k, check_summary, check_grade, check_generate, check_regrade_keeps_records)
+def check_servers():
+    """Several --url servers: requests go to the least busy one, ties to the one sent fewer."""
+    sv = ev._Servers(["http://a", "http://b", "http://c"])
+    first = [sv.acquire() for _ in range(3)]
+    ok = check("servers: one each while all busy", sorted(first), ["http://a", "http://b", "http://c"])
+    sv.release("http://b")
+    ok &= check("servers: freed one gets the next", sv.acquire(), "http://b")
+    for u in ("http://a", "http://b", "http://c"):
+        sv.release(u)
+    ok &= check("servers: idle tie goes to the one sent fewer", sv.acquire(), "http://a")
+    ok &= check("servers: sent counts", dict(sv.sent), {"http://a": 2, "http://b": 2, "http://c": 1})
+    return ok
+
+
+CHECKS = (check_pass_at_k, check_summary, check_grade, check_generate, check_regrade_keeps_records, check_servers)
 
 
 def test_pass_at_k():
@@ -188,6 +202,12 @@ def test_generate():
 
 def test_regrade_keeps_records():
     assert check_regrade_keeps_records()
+
+
+def test_servers():
+    assert check_servers()
+
+
 
 
 def main():

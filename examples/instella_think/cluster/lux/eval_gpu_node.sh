@@ -23,6 +23,10 @@ WANDB_MODE="$(source "${JOB_DIR}/spec.env"; echo "${WANDB_MODE:-online}")"
 WANDB_ENTITY="$(source "${JOB_DIR}/spec.env"; echo "${WANDB_ENTITY:-${LUX_WANDB_ENTITY}}")"
 # Optional request ramp (miles MILES_ROLLOUT_RAMP_S, seconds; 0 = off); see run_gpu_node.sh.
 RAMP_S="$(source "${JOB_DIR}/spec.env"; echo "${EVAL_RAMP_S:-0}")"
+# EVAL_MODE=offline: standalone sglang servers scored by eval_code_ckpt.py (offline_eval_in_container.sh);
+# default: miles' own eval through --debug-rollout-only (eval_in_container.sh).
+EVAL_SCRIPT=eval_in_container.sh
+[ "$(source "${JOB_DIR}/spec.env"; echo "${EVAL_MODE:-}")" = offline ] && EVAL_SCRIPT=offline_eval_in_container.sh
 
 cat > "${NL}/container.env" <<EOF
 HOME=/root
@@ -53,7 +57,7 @@ apptainer instance start --cleanenv --fakeroot --overlay "${NL}/overlay" --no-ho
    --bind "${LUX_FS}" --bind "${LUX_HOME}" --bind "${NL}" --env-file "${NL}/container.env" \
    "${SIF}" "${INST}" || { say "FATAL: instance start failed"; touch "${JOB_DIR}/failed"; exit 1; }
 apptainer exec --cleanenv --env-file "${NL}/container.env" "instance://${INST}" \
-   bash "${LUX_DIR}/eval_in_container.sh"
+   bash "${LUX_DIR}/${EVAL_SCRIPT}"
 rc=$?
 say "container session ended (rc=${rc})"
 apptainer instance stop "${INST}" >/dev/null 2>&1
