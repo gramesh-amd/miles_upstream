@@ -723,6 +723,49 @@ class _Window:
 WINDOW = _Window(_WINDOW_MAX)
 
 
+class _RetiredSkips:
+    """Samples that retire_solved skipped at draw time since the last rollout log: prompts solved on
+    every sample of their previous visit, so never generated and missing from WINDOW."""
+
+    def __init__(self):
+        self.lock, self.n = threading.Lock(), 0
+
+    def add(self, n: int):
+        with self.lock:
+            self.n += n
+
+    def drain(self) -> int:
+        with self.lock:
+            n, self.n = self.n, 0
+        return n
+
+
+RETIRED_SKIPS = _RetiredSkips()
+
+
+def note_retired_skip(group) -> None:
+    """Called by retire_solved for each prompt it skips (group = the prompt's unsent samples)."""
+    RETIRED_SKIPS.add(len(group))
+
+
+def incl_retired_metrics(window: list, n_imputed: int) -> dict:
+    """rollout/code/incl_retired/*: the pass metrics as if every prompt retire_solved skipped had been
+    drawn and solved again on all its samples (pass rate 1, as when it was retired). A prompt that
+    is returned (RETIRE_RETURN_FRAC) is generated and already in `window`; one that fails then is
+    reactivated, so the imputation holds for the retired set as it stands."""
+    graded = [r for r, f in window if f is not None]
+    out = {"n_imputed": n_imputed}
+    if window or n_imputed:
+        n = len(window) + n_imputed
+        out["solve_rate_all"] = (sum(r >= 1.0 - 1e-9 for r, _ in window) + n_imputed) / n
+        out["pass_rate_all"] = (sum(r for r, _ in window) + n_imputed) / n
+    if graded or n_imputed:
+        n = len(graded) + n_imputed
+        out["pass_rate_mean"] = (sum(graded) + n_imputed) / n
+        out["all_pass_rate"] = (sum(r >= 1.0 - 1e-9 for r in graded) + n_imputed) / n
+    return out
+
+
 def pass_rate_metrics(rates: list) -> dict:
     """Over graded samples only (think-gate, no-code and api_error samples never reach the grader),
     so these rise when truncation rises; solve_rate_all / pass_rate_all in log_rollout_data count
@@ -759,6 +802,8 @@ def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics=None, roll
                                        including groups the dynamic filter dropped
         rollout/code_hack/trained/<k>  the batch handed to the trainer (sample.metadata)
         rollout/code/<k>               pass_rate_metrics, same two scopes (rollout/code/trained/<k>)
+        rollout/code/incl_retired/<k>  with RETIRE_SOLVED=1: solve/pass rates counting each sample
+                                       of a prompt skipped as retired as solved (incl_retired_metrics)
     Returns False so miles' default rollout logging still runs."""
     try:
         from miles.utils.metric_utils import compute_rollout_step
@@ -785,6 +830,9 @@ def log_rollout_data(rollout_id, args, samples, rollout_extra_metrics=None, roll
             log_dict["rollout/code/pass_rate_all"] = sum(r for r, _ in window) / len(window)
             log_dict["rollout/code/gated_rate"] = 1.0 - len(graded) / len(window)
         log_dict |= {f"rollout/code/trained/{k}": v for k, v in pass_rate_metrics(trained_rates).items()}
+        n_imputed = RETIRED_SKIPS.drain()
+        if "retire_solved" in sys.modules:  # RETIRE_SOLVED=1: logged every step, also when nothing was skipped
+            log_dict |= {f"rollout/code/incl_retired/{k}": v for k, v in incl_retired_metrics(window, n_imputed).items()}
         if log_dict:
             log_dict["rollout/step"] = compute_rollout_step(args, rollout_id)
             logger.info("code_hack %s: %s", rollout_id, log_dict)

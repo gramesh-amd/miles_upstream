@@ -236,3 +236,108 @@ def test_log_rollout_data_drains_counts(tmp_path):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
+
+
+# --- skipped prompts counted as solved (rollout/.../incl_retired/*) ---------------------------
+def test_skips_reach_metric_listeners(tmp_path, monkeypatch):
+    import code_reward as cr
+    import per_domain_logger as pdl
+
+    cr.RETIRED_SKIPS.drain()
+    pdl.RETIRED.drain()
+    args, src = make_source(tmp_path)
+    visit_all(args, src)
+    monkeypatch.setattr(rs, "RETURN_FRAC", 0.0)
+    rs._COUNTS.clear()
+    src.get_samples(50)
+    skipped = rs._COUNTS["skipped"]
+    assert skipped > 0
+    assert cr.RETIRED_SKIPS.drain() == skipped * N
+    imputed = pdl.RETIRED.drain()
+    assert len(imputed) == skipped * N
+    assert all(r["reward"] == pdl.SOLVED_REWARD and r["pass_rate"] == 1.0 for r in imputed)
+    # One group id per skipped prompt, N samples each.
+    from collections import Counter
+    assert set(Counter(r["group"] for r in imputed).values()) == {N}
+
+
+def test_listener_failure_does_not_break_draws(tmp_path, monkeypatch):
+    import code_reward as cr
+
+    args, src = make_source(tmp_path)
+    visit_all(args, src)
+    monkeypatch.setattr(rs, "RETURN_FRAC", 0.0)
+    monkeypatch.setattr(cr, "note_retired_skip", lambda group: 1 / 0)
+    assert sorted(cid(g) for g in src.get_samples(50)) == list(range(1, 100, 2))
+
+
+def test_code_incl_retired_metrics():
+    import code_reward as cr
+
+    window = [(1.0, {}), (0.5, {}), (0.0, None)]  # solved, partial, gated (think gate / no code)
+    m = cr.incl_retired_metrics(window, 8)
+    assert m["n_imputed"] == 8
+    assert m["solve_rate_all"] == pytest.approx(9 / 11)
+    assert m["pass_rate_all"] == pytest.approx(9.5 / 11)
+    assert m["pass_rate_mean"] == pytest.approx(9.5 / 10)
+    assert m["all_pass_rate"] == pytest.approx(9 / 10)
+    # Nothing skipped: the plain metrics.
+    m0 = cr.incl_retired_metrics(window, 0)
+    assert m0["solve_rate_all"] == pytest.approx(1 / 3) and m0["all_pass_rate"] == pytest.approx(1 / 2)
+
+
+def test_code_log_adds_incl_retired(monkeypatch):
+    import code_reward as cr
+    from miles.utils.tracking_utils import tracking
+
+    logged = []
+    monkeypatch.setattr(tracking, "log", lambda args, d, step_key=None: logged.append(d))
+    import miles.utils.metric_utils as mu
+    monkeypatch.setattr(mu, "compute_rollout_step", lambda args, rid: rid)
+    cr.WINDOW.drain()
+    cr.RETIRED_SKIPS.drain()
+    for r in (1.0, 0.0, 0.25, 1.0):
+        cr.WINDOW.add(r, {})
+    cr.RETIRED_SKIPS.add(4)
+    cr.log_rollout_data(7, SimpleNamespace(), [])
+    d = logged[-1]
+    assert d["rollout/code/solve_rate_all"] == pytest.approx(2 / 4)  # unchanged plain metric
+    assert d["rollout/code/incl_retired/solve_rate_all"] == pytest.approx(6 / 8)
+    assert d["rollout/code/incl_retired/n_imputed"] == 4
+    assert cr.RETIRED_SKIPS.drain() == 0
+
+
+def test_per_domain_incl_retired(monkeypatch):
+    import per_domain_logger as pdl
+
+    logged = []
+    monkeypatch.setattr(pdl.tracking, "log", lambda args, d, step_key=None: logged.append(d))
+    monkeypatch.setattr(pdl, "compute_rollout_step", lambda args, rid: rid)
+    pdl.WINDOW.drain()
+    pdl.RETIRED.drain()
+
+    def grp(route, gidx, rewards):
+        out = []
+        for r in rewards:
+            s = Sample(prompt="x", metadata={"route": route, "src": "s", "code_pass_rate": r})
+            s.group_index = gidx
+            s.reward = r
+            out.append(s)
+        return out
+
+    g = grp("stdio", 1, [1.0, 0.0] * (N // 2))
+    pdl.note(g, [s.reward for s in g])
+    pdl.note_retired_skip(grp("stdio", None, [0.0] * N))  # skipped: imputed as solved whatever it holds
+    pdl.note_retired_skip(grp("function", None, [0.0] * N))
+    pdl.log_per_domain_metrics(3, SimpleNamespace(n_samples_per_prompt=N), [], {}, 0.0)
+    d = logged[-1]
+    base = "rollout/domain/route/stdio"
+    assert d[f"{base}/count"] == N and d[f"{base}/solve_rate"] == pytest.approx(0.5)  # plain stats unchanged
+    assert d[f"{base}/incl_retired/count"] == 2 * N
+    assert d[f"{base}/incl_retired/count_imputed"] == N
+    assert d[f"{base}/incl_retired/solve_rate"] == pytest.approx(0.75)
+    assert d[f"{base}/incl_retired/group_all_solved"] == pytest.approx(0.5)
+    assert d[f"{base}/incl_retired/group_none_solved"] == pytest.approx(0.0)
+    # A domain seen only through skipped prompts still gets its incl_retired stats.
+    assert d["rollout/domain/route/function/incl_retired/solve_rate"] == pytest.approx(1.0)
+    assert d["rollout/domain/route/function/count"] == 0

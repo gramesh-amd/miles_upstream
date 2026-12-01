@@ -15,7 +15,9 @@ rollout), sharing this module's state:
         skips retired prompts at draw time, except a RETIRE_RETURN_FRAC share of them.
     ROLLOUT_LOG_HOOKS += retire_solved.log_rollout_data
         rollout/retire/{n_retired, skipped, returned, newly_retired, reactivated}.
-run_async.sh wires all three under RETIRE_SOLVED=1.
+run_async.sh wires all three under RETIRE_SOLVED=1. Each skipped prompt is also passed to
+code_reward / per_domain_logger (note_retired_skip, when loaded), which log their pass metrics a
+second time with it counted as solved on every sample (.../incl_retired/*).
 
 The worker thread draws prompts while the rollout loop runs the filter, hence _LOCK. The retired set
 and the RNG of the return draws are saved next to miles' dataset state at every checkpoint
@@ -29,6 +31,7 @@ import json
 import logging
 import os
 import random
+import sys
 import threading
 
 import torch
@@ -87,6 +90,22 @@ def retire_solved_filter(args, samples, **kwargs):
     return call_dynamic_filter(_INNER, args, samples, **kwargs)
 
 
+# Modules (already imported in this process) told about each skipped prompt, so their pass metrics can
+# count it as solved (rollout/code/incl_retired/*, rollout/domain/*/incl_retired/*).
+SKIP_LISTENERS = ("code_reward", "per_domain_logger")
+
+
+def _notify_skip(group) -> None:
+    for name in SKIP_LISTENERS:
+        fn = getattr(sys.modules.get(name), "note_retired_skip", None)
+        if fn is None:
+            continue
+        try:
+            fn(group)
+        except Exception as exc:  # metrics only: never break the draw
+            logger.warning("retire_solved: %s.note_retired_skip failed (%s)", name, exc)
+
+
 def _state_path(directory: str, rollout_id) -> str:
     return os.path.join(directory, f"rollout/retired_solved_{rollout_id}.pt")
 
@@ -114,6 +133,7 @@ class RetireSolvedDataSource(RolloutDataSourceWithBuffer):
                 if skip:
                     skipped += 1
                     self._skip_streak += 1
+                    _notify_skip(group)
                     continue
                 out.append(group)
                 need -= 1

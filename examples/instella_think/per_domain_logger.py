@@ -24,6 +24,11 @@ Stats per domain:
                     share of prompts (complete groups) whose samples all / none solved: the
                     groups that carry no gradient under GRPO and that the dynamic filter drops
   trained_count     samples of the domain in the batch handed to the trainer
+  incl_retired/*    with RETIRE_SOLVED=1: count, reward_mean, solve_rate, nonzero_rate,
+                    pass_rate_mean, group_all_solved, group_none_solved as if every prompt
+                    retire_solved skipped at draw time (solved on all samples of its previous
+                    visit) had been generated and solved again; count_imputed is how many samples
+                    that adds. Lengths and truncation have no such counterpart.
 
 Scope. The trainer batch (the hook's `samples`) is what is left after the dynamic filter, which
 under the binary reward drops every all-pass and all-fail group, so its solve rate is biased.
@@ -38,6 +43,7 @@ Returns False so miles' default rollout logging still runs; this only adds keys.
 
 import logging
 import os
+import sys
 import threading
 from collections import defaultdict
 
@@ -113,6 +119,23 @@ class _Window:
 
 
 WINDOW = _Window(_WINDOW_MAX)
+# Samples of prompts retire_solved skipped (note_retired_skip), imputed as solved.
+RETIRED = _Window(_WINDOW_MAX)
+_RETIRED_GROUP = [0]
+
+
+def note_retired_skip(group) -> None:
+    """Called by retire_solved for each prompt it skips (group = the prompt's unsent samples). Never raises."""
+    try:
+        with RETIRED._lock:
+            _RETIRED_GROUP[0] += 1
+            gid = ("retired", _RETIRED_GROUP[0])
+        meta = _meta(group[0]) if group else {}
+        domains = {k: _domain(meta, k) for k in KEYS}
+        for _ in group:
+            RETIRED.add({"domains": domains, "reward": SOLVED_REWARD, "pass_rate": 1.0, "group": gid})
+    except Exception:
+        logger.exception("per_domain_logger.note_retired_skip failed")
 
 
 def note(samples, rewards) -> None:
@@ -154,6 +177,29 @@ def _stats(recs: list[dict], n_per_prompt: int) -> dict[str, float]:
     return out
 
 
+def _incl_retired_stats(recs: list, imputed: list, n_per_prompt: int) -> dict[str, float]:
+    """The reward-side stats of _stats over the graded records plus the imputed (retired) ones."""
+    allr = recs + imputed
+    if not allr:
+        return {}
+    rewards = np.array([r["reward"] for r in allr])
+    solved = rewards >= SOLVED_REWARD - _EPS
+    out = {"count": len(allr), "count_imputed": len(imputed), "reward_mean": float(rewards.mean()),
+           "solve_rate": float(solved.mean()), "nonzero_rate": float((rewards > 0).mean())}
+    rates = [r["pass_rate"] for r in allr if r["pass_rate"] is not None]
+    if rates:
+        out["pass_rate_mean"] = float(np.mean(rates))
+    groups = defaultdict(list)
+    for r, ok in zip(allr, solved, strict=True):
+        if r["group"] is not None:
+            groups[r["group"]].append(bool(ok))
+    complete = [g for g in groups.values() if len(g) >= n_per_prompt]
+    if complete:
+        out["group_all_solved"] = float(np.mean([all(g) for g in complete]))
+        out["group_none_solved"] = float(np.mean([not any(g) for g in complete]))
+    return out
+
+
 def _flatten(samples) -> list:
     out = []
     for item in samples or []:
@@ -165,6 +211,8 @@ def log_per_domain_metrics(rollout_id, args, samples: list[Sample], rollout_extr
     try:
         trained = _flatten(samples)
         recs = WINDOW.drain()
+        imputed = RETIRED.drain()
+        with_retired = "retire_solved" in sys.modules  # RETIRE_SOLVED=1: incl_retired/* every step
         if not recs:  # the reward function does not call note(): use the trainer batch
             recs = [rec for s in trained if (rec := _record(s, _reward(args, s))) is not None]
         n_per_prompt = int(getattr(args, "n_samples_per_prompt", 1) or 1)
@@ -181,10 +229,17 @@ def log_per_domain_metrics(rollout_id, args, samples: list[Sample], rollout_extr
             trained_counts = defaultdict(int)
             for s in trained:
                 trained_counts[_domain(_meta(s), key) or "other"] += 1
-            for domain in sorted(set(by_domain) | set(trained_counts)):
+            imp_by_domain: dict[str, list[dict]] = defaultdict(list)
+            for r in imputed:  # like the graded records: a sample without the field is left out
+                if (d := r["domains"].get(key)) is not None:
+                    imp_by_domain[d].append(r)
+            for domain in sorted(set(by_domain) | set(trained_counts) | (set(imp_by_domain) if with_retired else set())):
                 m = _stats(by_domain[domain], n_per_prompt) if by_domain.get(domain) else {"count": 0}
                 m["trained_count"] = trained_counts.get(domain, 0)
                 log_dict |= {f"rollout/domain/{key}/{domain}/{k}": v for k, v in m.items()}
+                if with_retired:
+                    inc = _incl_retired_stats(by_domain.get(domain, []), imp_by_domain.get(domain, []), n_per_prompt)
+                    log_dict |= {f"rollout/domain/{key}/{domain}/incl_retired/{k}": v for k, v in inc.items()}
                 if key == KEYS[0] and m["count"]:
                     parts.append(
                         f"{domain}: n={m['count']} solve={m['solve_rate']:.3f} "
