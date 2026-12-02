@@ -31,6 +31,7 @@ EOF
 # --cleanenv drops the submitting shell's environment, so prefilter.sh's settings and the grading
 # knobs that decide a solve (code_reward.py) are passed on explicitly when set.
 for v in N MAX_PASS_RATE DROP_UNSOLVED TEMPERATURE MAX_NEW_TOKENS CONTEXT_LEN HF_CKPT LIMIT PREFILTER_SHARDS \
+         CONCURRENCY SGLANG_MAX_RUNNING_REQUESTS SGLANG_MEM_FRACTION SGLANG_CUDA_GRAPH_MAX_BS \
          CODE_REQUIRE_THINK CODE_MAX_TESTS CODE_EXEC_TIMEOUT CODE_REWARD_MODE CODE_PARTIAL_CREDIT \
          CODE_REWARD_PASS_THRESHOLD CODE_STRICT_GRADING; do
    if [ -n "${!v+x}" ]; then echo "${v}=${!v}" >> "${NL}/container.env"; fi
