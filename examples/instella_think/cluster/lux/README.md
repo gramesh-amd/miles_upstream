@@ -59,6 +59,17 @@ the once-only steps below (SIF, checkpoint, data, Megatron) and `wandb login` on
 Cross-node collectives use RCCL's socket transport over `bond0` (the container's verbs stack
 cannot drive the Pollara NICs); set up RoCE for RCCL if weight sync becomes the bottleneck.
 
+## SFT: `sft.sbatch`
+
+`sft.sbatch` runs `run_sft.sh` (distillation SFT, see `data_sft/`) on every node of the job (all trainers, no
+sandbox): `sft_gpu_node.sh` starts the container, `sft_in_container.sh` does the usual per-container setup, rank 0
+starts Ray and runs the launcher, the others join as workers. Same spec convention as `run.sbatch`:
+
+```bash
+sbatch -A <account> -N 2 -t 12:00:00 -o ~/logs/%x-%j.out examples/instella_think/cluster/lux/sft.sbatch \
+  examples/instella_think/cluster/lux/specs/sft_distill.env SFT_DATA=<train.jsonl> SAVE_TAG=<tag> REF_LOAD=<dir>
+```
+
 ## Steps by hand (debugging)
 
 ```bash
