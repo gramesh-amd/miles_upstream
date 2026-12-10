@@ -441,8 +441,10 @@ def pass_rate(code: str, tests, opts=None, flags=None) -> float | None:
 # --- benchmarks (oe-eval ::olmo3:adapt protocol) ------------------------------------
 def _bench_answer(response: str) -> str:
     """oe-eval's r1_style output processor: drop everything up to the LAST </think>. With no
-    </think> at all the whole response is searched, so there is no think gate here."""
-    answer = re.sub(r"(?ms).*</think>", "", response)
+    </think> at all the whole response is searched, so there is no think gate here.
+    rfind, not re.sub(r"(?s).*</think>"): that regex is quadratic when </think> is missing."""
+    i = response.rfind("</think>")
+    answer = response[i + len("</think>"):] if i >= 0 else response
     answer = re.sub(r"(?ms)^\s*<answer>\s*", "", answer)
     answer = re.sub(r"(?ms)</answer>\s*$", "", answer)
     return _SPECIAL_TOKEN_RE.sub("", answer)
