@@ -161,8 +161,10 @@ def sample_record(cr, ds: str, pi: int, k: int, row: dict) -> dict:
 
 
 def prompt_ids(tok, messages) -> list:
-    """The prompt token ids exactly as the training rollout builds them."""
+    """The prompt token ids exactly as the training rollout builds them. EVAL_PROMPT_SUFFIX (e.g. "<think>\\n",
+    for runs trained with that response prefix forced) is appended after the generation prompt; default none."""
     text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    text += os.environ.get("EVAL_PROMPT_SUFFIX", "").encode().decode("unicode_escape")
     return tok(text, add_special_tokens=False)["input_ids"]
 
 

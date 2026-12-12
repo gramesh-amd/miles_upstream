@@ -211,7 +211,7 @@ say "servers: ${URLS}"
 
 STEP_DIR="iter_$(printf %07d "${EVAL_STEP}" 2>/dev/null || echo "${EVAL_STEP}")"
 [ "${EVAL_STEP}" = release ] && STEP_DIR=release
-OUT="${EVAL_SOURCE_DIR}/offline_evals/ctx${EVAL_CTX}_n${EVAL_N}$([ "${EVAL_LIMIT:-0}" = 0 ] || echo "_limit${EVAL_LIMIT}")/${STEP_DIR}"
+OUT="${EVAL_SOURCE_DIR}/offline_evals/ctx${EVAL_CTX}_n${EVAL_N}$([ "${EVAL_LIMIT:-0}" = 0 ] || echo "_limit${EVAL_LIMIT}")$([ -z "${EVAL_PROMPT_SUFFIX:-}" ] || echo "_psfx")/${STEP_DIR}"
 if [ -f "${OUT}/summary.json" ]; then
    mv "${OUT}" "${OUT}.prev.$(date +%Y%m%d_%H%M%S)" || fail "cannot move the earlier result in ${OUT} aside"
 fi
@@ -252,7 +252,7 @@ echo "eval done" > "${JOB_DIR}/run.status"
 
 # Pass@1 line for quick tables and the checkpoint pruner (one file per context length).
 SCORES="$(python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); print(json.dumps({k: v["pass@1"] for k, v in s.items() if isinstance(v, dict) and "pass@1" in v} | ({"lcb_v5v6": s["lcb_v5v6"]} if "lcb_v5v6" in s else {})))' "${OUT}/summary.json")"
-TAGFILE=".offline_evals$([ -z "${CTX_TAG}" ] || echo ".ctx${EVAL_CTX}")$([ "${EVAL_LIMIT:-0}" = 0 ] || echo ".smoke").txt"
+TAGFILE=".offline_evals$([ -z "${CTX_TAG}" ] || echo ".ctx${EVAL_CTX}")$([ "${EVAL_LIMIT:-0}" = 0 ] || echo ".smoke")$([ -z "${EVAL_PROMPT_SUFFIX:-}" ] || echo ".psfx").txt"
 echo "iter ${EVAL_STEP} n=${EVAL_N} ctx=${EVAL_CTX}: ${SCORES}" >> "${EVAL_SOURCE_DIR}/${TAGFILE}"
 say "scores: ${SCORES}"
 
